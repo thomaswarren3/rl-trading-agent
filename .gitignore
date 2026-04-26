@@ -1,0 +1,28 @@
+@"
+# Virtual environment
+venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Environment variables
+.env
+
+# Data files
+data/raw/
+data/processed/
+*.csv
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Mac
+.DS_Store
+
+# VS Code
+.vscode/
+"@ | Out-File -FilePath .gitignore -Encoding utf8

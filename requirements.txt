@@ -1,0 +1,16 @@
+finrl==0.3.7
+stable-baselines3==2.3.2
+gymnasium==0.29.1
+yfinance==0.2.40
+pandas==2.1.4
+numpy==1.26.4
+matplotlib==3.8.2
+alpaca-trade-api==3.0.2
+python-dotenv==1.0.0
+jupyter==1.0.0
+ta==0.11.0
+scikit-learn==1.4.0
+tensorboard==2.16.2
+exchange_calendars
+wrds
+stockstats
