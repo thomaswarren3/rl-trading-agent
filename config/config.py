@@ -22,9 +22,9 @@ TRAIN_WINDOW_DAYS      = 63
 VALIDATION_WINDOW_DAYS = 63
 
 # ── Agent Parameters ─────────────────────────────────────────
-H_MAX            = 10
+H_MAX            = 50
 INITIAL_CAPITAL  = 100_000
-TRANSACTION_COST = 0.001
+TRANSACTION_COST = 0.0005
 
 # ── Technical Indicators ─────────────────────────────────────
 INDICATORS = ["macd", "rsi_30", "cci_30", "dx_30"]
