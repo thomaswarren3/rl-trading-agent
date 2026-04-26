@@ -14,3 +14,4 @@ tensorboard==2.16.2
 exchange_calendars
 wrds
 stockstats
+gymnasium
