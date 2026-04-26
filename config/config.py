@@ -5,7 +5,7 @@ DOW_30_TICKERS = [
     "AXP", "AMGN", "AAPL", "BA", "CAT", "CSCO", "CVX",
     "GS", "HD", "HON", "IBM", "INTC", "JNJ", "KO", "JPM",
     "MCD", "MMM", "MRK", "MSFT", "NKE", "PG", "TRV",
-    "UNH", "CRM", "VZ", "V", "WBA", "WMT", "DIS", "DOW"
+    "UNH", "CRM", "VZ", "V", "WMT", "DIS", "DOW"
 ]
 
 # ── Date Ranges ─────────────────────────────────────────────
