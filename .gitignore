@@ -29,3 +29,6 @@ data/processed/
 
 models/
 logs/
+
+evaluation/rolling/
+evaluation/plots/

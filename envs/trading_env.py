@@ -180,15 +180,22 @@ class StockTradingEnv(gym.Env):
             if shares < 0:
                 shares_to_sell = min(abs(shares), int(self.holdings[i]))
                 if shares_to_sell > 0:
-                    sale_value          = shares_to_sell * prices[i]
-                    transaction_fee     = sale_value * TRANSACTION_COST
-                    self.balance       += sale_value - transaction_fee
-                    self.holdings[i]   -= shares_to_sell
+                    sale_value      = shares_to_sell * prices[i]
+                    # ATR-based slippage — more volatile stocks cost more to trade
+                    atr_idx         = FEATURE_COLUMNS.index("atr_normalized")
+                    atr_norm        = self.feature_array[self.current_step, i, atr_idx]
+                    slippage        = TRANSACTION_COST + (atr_norm * 0.1)
+                    transaction_fee = sale_value * slippage
+                    self.balance   += sale_value - transaction_fee
+                    self.holdings[i] -= shares_to_sell
 
         # ── Execute Buys ───────────────────────────────────────────────
         for i, shares in enumerate(action):
             if shares > 0:
-                cost_per_share  = prices[i] * (1 + TRANSACTION_COST)
+                atr_idx        = FEATURE_COLUMNS.index("atr_normalized")
+                atr_norm       = self.feature_array[self.current_step, i, atr_idx]
+                slippage       = TRANSACTION_COST + (atr_norm * 0.1)
+                cost_per_share = prices[i] * (1 + slippage)
                 if cost_per_share <= 0 or self.balance <= 0:
                     continue
                 max_affordable  = int(self.balance // cost_per_share)
