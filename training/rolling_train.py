@@ -136,9 +136,10 @@ def make_agent(algo_name, env, n_stocks):
         )
 
     elif algo_name == "DDPG":
+        n_actions = env.action_space.shape[-1]
         action_noise = NormalActionNoise(
-            mean  = np.zeros(n_stocks),
-            sigma = 0.1 * np.ones(n_stocks)
+            mean  = np.zeros(n_actions),
+            sigma = 0.1 * np.ones(n_actions)
         )
         return DDPG(
             policy                = "MlpPolicy",
@@ -147,8 +148,6 @@ def make_agent(algo_name, env, n_stocks):
             batch_size            = 128,
             gamma                 = 0.99,
             buffer_size           = 100_000,
-            optimize_memory_usage = False,
-            handle_timeout_termination = False,
             action_noise          = action_noise,
             device                = "cuda",
             verbose               = 0,
