@@ -21,6 +21,12 @@ from config.config import (
 )
 from envs.trading_env import StockTradingEnv
 
+# ── DDPG minimum Sharpe threshold ──────────────────────────────────────────────
+# DDPG is high-variance — only select it when it has genuinely learned something.
+# Below this threshold it's likely memorizing noise, not real patterns.
+# Run 4 Q4: DDPG selected at +0.16 Sharpe → traded -6.49% (worst quarter ever)
+DDPG_MIN_SHARPE = 0.5
+
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
 def calculate_sharpe(value_history, risk_free_rate=0.02):
@@ -136,22 +142,23 @@ def make_agent(algo_name, env, n_stocks):
         )
 
     elif algo_name == "DDPG":
-        n_actions = env.action_space.shape[-1]
+        # Derive action dimensions from env to avoid shape mismatches
+        n_actions    = env.action_space.shape[-1]
         action_noise = NormalActionNoise(
             mean  = np.zeros(n_actions),
             sigma = 0.1 * np.ones(n_actions)
         )
         return DDPG(
-            policy                = "MlpPolicy",
-            env                   = env,
-            learning_rate         = 1e-4,
-            batch_size            = 128,
-            gamma                 = 0.99,
-            buffer_size           = 100_000,
-            action_noise          = action_noise,
-            device                = "cuda",
-            verbose               = 0,
-            policy_kwargs         = dict(net_arch=[256, 256, 128])
+            policy        = "MlpPolicy",
+            env           = env,
+            learning_rate = 1e-4,
+            batch_size    = 128,
+            gamma         = 0.99,
+            buffer_size   = 100_000,
+            action_noise  = action_noise,
+            device        = "cuda",
+            verbose       = 0,
+            policy_kwargs = dict(net_arch=[256, 256, 128])
         )
 
     raise ValueError(f"Unknown algorithm: {algo_name}")
@@ -224,11 +231,20 @@ def rolling_train(
 
     For each quarter:
       1. Train all agents on growing window of historical data
-      2. Optionally bootstrap anomaly periods into training
+      2. Bootstrap anomaly periods into training
       3. Validate each agent on the next 63 days
       4. Select best agent by Sharpe ratio
-      5. Trade with selected agent for the following quarter
-      6. Roll forward and repeat
+         - DDPG requires minimum Sharpe of 0.5 to be eligible
+      5. Apply hard drawdown circuit breaker (-15%)
+      6. Trade with selected agent for the following quarter
+      7. Roll forward and repeat
+
+    NOTE: Before running, prevent Windows sleep with:
+        powercfg /change standby-timeout-ac 0
+        powercfg /change monitor-timeout-ac 0
+    Restore after with:
+        powercfg /change standby-timeout-ac 30
+        powercfg /change monitor-timeout-ac 15
     """
 
     print("=" * 60)
@@ -236,6 +252,7 @@ def rolling_train(
     print(f"Trading period: {start_date} to {end_date}")
     print(f"Algorithms:     {algos}")
     print(f"Base timesteps: {train_timesteps:,}")
+    print(f"DDPG min Sharpe threshold: {DDPG_MIN_SHARPE}")
     print("=" * 60)
 
     # Get all unique sorted trading dates
@@ -295,7 +312,7 @@ def rolling_train(
         val_dates   = all_dates[val_start_idx:val_end_idx]
         trade_dates = all_dates[trade_start_idx:trade_end_idx]
 
-        # Scale timesteps with quarter number — more history needs more training
+        # Scale timesteps with quarter number
         scaled_timesteps = min(
             train_timesteps + (quarter_num * 10_000),
             400_000
@@ -363,16 +380,37 @@ def rolling_train(
             continue
 
         # ── Select best agent by Sharpe ────────────────────────────────
-        best_algo   = max(val_results, key=lambda a: val_results[a]["sharpe"])
+        # DDPG requires minimum Sharpe threshold to be eligible for selection.
+        # Below threshold it's likely overfitting to validation noise.
+        raw_best = max(val_results, key=lambda a: val_results[a]["sharpe"])
+
+        filtered_results = {
+            a: m for a, m in val_results.items()
+            if a != "DDPG" or m["sharpe"] >= DDPG_MIN_SHARPE
+        }
+
+        # If all algorithms filtered (unlikely), fall back to full results
+        if not filtered_results:
+            print(f"  ⚠️  All algorithms below threshold, using full results")
+            filtered_results = val_results
+
+        best_algo   = max(filtered_results, key=lambda a: filtered_results[a]["sharpe"])
         best_sharpe = val_results[best_algo]["sharpe"]
         best_model  = trained_models[best_algo]
+
+        # Log if DDPG was filtered out
+        if raw_best == "DDPG" and best_algo != "DDPG":
+            raw_sharpe = val_results["DDPG"]["sharpe"]
+            print(
+                f"  ⚠️  DDPG filtered (Sharpe {raw_sharpe:+.4f} < "
+                f"threshold {DDPG_MIN_SHARPE}), using {best_algo} instead"
+            )
+
         print(f"\n  ✅ Selected: {best_algo} (Sharpe: {best_sharpe:+.4f})")
 
         # ── Hard drawdown circuit breaker ──────────────────────────────
-        # If portfolio is down more than 15% from peak, skip trading
-        # this quarter and hold cash instead
-        peak_value    = max(all_portfolio_values)
-        current_dd    = (current_value - peak_value) / peak_value
+        peak_value = max(all_portfolio_values)
+        current_dd = (current_value - peak_value) / peak_value
         if current_dd < -0.15:
             print(
                 f"  ⚠️  Drawdown {current_dd*100:.1f}% exceeds -15% threshold. "
