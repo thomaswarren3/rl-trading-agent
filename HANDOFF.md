@@ -1,5 +1,5 @@
 # RL Trading Agent — Project Handoff Document
-*Last updated: April 27 2026*
+*Last updated: April 29 2026*
 
 ---
 
@@ -14,11 +14,11 @@ add an LLM sentiment layer and eventually trade with real money.
 ## Stack
 - Python 3.10.11 in a venv
 - FinRL 0.3.7 — environment scaffolding
-- Stable Baselines3 — RL training (PPO, A2C, DDPG)
+- Stable Baselines3 2.3.2 — RL training (PPO, A2C, DDPG)
 - Gymnasium — environment interface
 - yfinance — historical data
 - Alpaca paper trading API — live execution (paper trading only so far)
-- PyTorch with CUDA (RTX 4050 Laptop GPU, 6GB VRAM)
+- PyTorch with CUDA 12.1 (RTX 4050 Laptop GPU, 6GB VRAM)
 - VS Code, GitHub repo: rl-trading-agent (private)
 
 ---
@@ -38,16 +38,17 @@ rl-trading-agent/
 │   └── test_env.py             # environment smoke test
 ├── training/
 │   ├── train.py                # single PPO training script
-│   └── rolling_train.py        # quarterly rolling ensemble loop
+│   └── rolling_train.py        # quarterly rolling ensemble loop ✅ main script
 ├── evaluation/
-│   ├── evaluate.py             # equity curves, Sharpe, drawdown plots
-│   ├── baseline.py             # buy-and-hold benchmark comparison
+│   ├── evaluate.py             # single model equity curves
+│   ├── baseline.py             # buy-and-hold comparison
 │   └── rolling_evaluate.py     # full rolling results visualization
-├── evaluation/plots/           # saved chart images (gitignored)
+├── evaluation/plots/           # saved charts (gitignored)
 ├── evaluation/rolling/         # rolling run CSVs (gitignored)
-├── models/                     # saved model .zip files (gitignored)
+├── models/                     # saved models (gitignored)
 └── HANDOFF.md                  # this file
 ```
+
 ---
 
 ## Key Architectural Decisions (from paper research)
@@ -70,7 +71,6 @@ rl-trading-agent/
 - Strict chronological split: train 2015-2021, val 2022, test 2023-2024
 - Percentage changes not absolute prices fed to agent
 - Rolling window normalization using only past data
-- LLM inputs (future): anonymize ticker names and dates
 
 ### Current Config (config/config.py)
 ```python
@@ -115,119 +115,107 @@ volatility_20, atr, atr_normalized, close_normalized
 
 ---
 
-## Training Configurations
+## Rolling Ensemble Config (training/rolling_train.py)
 
-### Single Run (training/train.py)
+### Algorithm Configs
 ```python
-PPO(
-    learning_rate = 1e-4,
-    n_steps       = 2048,
-    batch_size    = 128,
-    n_epochs      = 10,
-    gamma         = 0.99,
-    gae_lambda    = 0.95,
-    clip_range    = 0.2,
-    ent_coef      = 0.05,
-    vf_coef       = 0.5,
-    max_grad_norm = 0.5,
-    device        = "cuda",
-    net_arch      = [256, 256, 128]
-)
-TOTAL_TIMESTEPS = 500_000
+PPO: lr=1e-4, n_steps=2048, batch=128, epochs=10,
+     gamma=0.99, gae=0.95, clip=0.2, ent=0.05,
+     net=[256,256,128], device=cuda
+
+A2C: lr=1e-4, n_steps=16, gamma=0.99, gae=0.95,
+     ent=0.05, net=[256,256,128], device=cuda
+
+DDPG: lr=1e-4, batch=128, gamma=0.99,
+      buffer_size=100_000,
+      action_noise=Normal(0, 0.1),
+      n_actions derived from env.action_space.shape[-1],
+      net=[256,256,128], device=cuda
 ```
 
-### Rolling Ensemble (training/rolling_train.py)
-- Trains PPO + A2C + DDPG every quarter on growing window
-- Validates each agent on next 63 days, selects best by Sharpe
-- Trades with selected agent for following quarter
+### Rolling Loop Parameters
 - Scaled timesteps: `base(200k) + (quarter_num × 10k)` capped at 400k
-- Anomaly bootstrapping: COVID crash + 2022 bear upweighted in training
-- Hard drawdown circuit breaker: holds cash if portfolio drops >15% from peak
-- Real-time progress callback: prints every 50k steps with ETA
-- **DDPG fix for Run 3:** `optimize_memory_usage=False,
-  handle_timeout_termination=False` — fixes ReplayBuffer conflict
+- Growing window: all history up to cursor
+- Anomaly bootstrapping: COVID crash + 2022 bear upweighted
+- Hard drawdown circuit breaker: holds cash if >15% from peak
+- **DDPG minimum Sharpe threshold: 0.5** — critical fix from Run 5
 
-### GPU Notes (RTX 4050 Laptop, 6GB VRAM)
-- CUDA confirmed working
-- PyTorch installed with CUDA 12.1
-- Keep laptop plugged in during training — battery saver throttles
-  CPU dramatically (Q11 went from 10min to 72min when unplugged)
-- Each quarter ~20-25 minutes for PPO+A2C (DDPG adds ~20min when working)
-- Full 11-quarter run ~4-5 hours plugged in, 8+ hours on battery
+### Pre-Run Commands (Windows)
+```bash
+# Prevent sleep during long training runs
+powercfg /change standby-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
 
----
-
-## Results
-
-### Run 1 — All fixes, DDPG broken (VRAM overflow)
-- Total Return: +18.02% | Sharpe: 0.41 | Max DD: -15.26%
-- DDPG worked in Q6 (+6.76%) but failed most quarters
-
-### Run 2 — Scaled timesteps + anomaly bootstrap, DDPG broken (API conflict) ✅ Current Best
-- **Total Return: +24.05%**
-- **Final Value: $124,050**
-- **Sharpe Ratio: 0.77**
-- **Max Drawdown: -8.07%**
-- Buy & Hold same period: ~+38%, Max DD ~-18%
-
-**Quarter-by-quarter breakdown:**
-| Q | Period | Selected | Val Sharpe | Return | Portfolio |
-|---|--------|----------|------------|--------|-----------|
-| 1 | May-Aug 2022 | PPO | -1.19 | -0.03% | $99,972 |
-| 2 | Aug-Oct 2022 | A2C | +0.69 | -1.88% | $98,094 |
-| 3 | Nov 22-Mar 23 | A2C | +2.02 | +3.11% | $101,141 |
-| 4 | Mar-Jun 2023 | PPO | -1.07 | -1.26% | $99,868 |
-| 5 | Jun-Aug 2023 | PPO | +1.16 | +0.56% | $100,423 |
-| 6 | Sep-Nov 2023 | PPO | -0.35 | +4.60% | $105,041 |
-| 7 | Dec 23-Mar 24 | PPO | +3.01 | +3.20% | $108,400 |
-| 8 | Mar-Jun 2024 | PPO | +3.65 | -1.06% | $107,251 |
-| 9 | Jun-Sep 2024 | A2C | -1.29 | +8.63% | $116,506 |
-| 10 | Sep-Dec 2024 | A2C | +2.33 | +7.31% | $125,025 |
-| 11 | Dec 2024 | PPO | +1.93 | -0.78% | $124,050 |
-
-**Key observations:**
-- PPO dominated Q5-Q8 (trending/uncertain conditions)
-- A2C dominated Q9-Q10 (strong bull run, +8.63% and +7.31%)
-- Max drawdown cut nearly in half vs Run 1 (-15.26% → -8.07%)
-- Sharpe nearly doubled (0.41 → 0.77)
-- Q11 A2C training took 72min vs normal 10min — laptop throttled
-  when unplugged, results still valid
-- DDPG failed all 11 quarters due to API conflict — fix ready for Run 3
-
-**Chart observations (rolling_full_results.png Run 1):**
-- Blue ensemble line stays near $100k through 2022 bear market
-  while buy-and-hold drops to $88k
-- Lines converge in early 2023 then ensemble breaks away mid-2023
-- Q9 and Q10 bars are the biggest positive quarters (+8.63%, +7.31%)
-- Buy-and-hold still outperforms on raw return but with much worse
-  drawdowns throughout 2022
-
-  **Chart observations (rolling_full_results.png Run 2):**
-- Ensemble line visibly smoother than Run 1 — tight to $100k through
-  entire 2022 bear market while buy-and-hold crashes to $88k
-- Drawdown panel is the standout — ensemble barely goes below -4%
-  the entire 2022-2024 period, buy-and-hold hits -17% in late 2022
-- Circuit breaker never triggered — ensemble stayed well above -15%
-  threshold throughout, significant improvement vs Run 1's -15.26% DD
-- Algorithm rotation visible in bar chart: PPO (green) dominates
-  Q5-Q8 in uncertain/trending conditions, A2C (orange) takes over
-  for Q9-Q10 capturing the summer-fall 2024 bull run
-- Q9 (+8.63%) and Q10 (+7.31%) are the biggest bars — both A2C,
-  both capturing strong directional moves
-- Negative quarters (Q2, Q4, Q8) all small and quickly recovered —
-  no sustained drawdown periods unlike Run 1
-- Buy-and-hold still wins on raw return (~$138k vs $124k) but the
-  risk profile comparison strongly favors the ensemble
+# Restore after
+powercfg /change standby-timeout-ac 30
+powercfg /change monitor-timeout-ac 15
+```
 
 ---
 
-## Run 3 Plan (next run)
-Priority fixes:
-1. **DDPG fix** — `optimize_memory_usage=False, handle_timeout_termination=False`
-   Expected impact: DDPG back in competition, should win several quarters
-   and push total return toward +30%
-2. **ATR-based slippage** — wire ATR into transaction cost model
-3. **Keep laptop plugged in** the entire run
+## Results — All Five Runs
+
+| Metric | Run 1 | Run 2 | Run 3 | Run 4 | **Run 5** |
+|--------|-------|-------|-------|-------|-----------|
+| Total Return | +18.02% | +24.05% | +13.08% | +6.34% | **+33.56%** |
+| Final Value | $118,019 | $124,050 | $113,079 | $106,340 | **$133,563** |
+| Sharpe Ratio | 0.41 | 0.77 | 0.33 | 0.10 | **0.81** |
+| Max Drawdown | -15.26% | -8.07% | -9.82% | -13.90% | -15.80% |
+| DDPG working | ❌ | ❌ | ❌ | ⚠️ Broken | ✅ Filtered |
+| Buy & Hold | ~+38% | ~+38% | ~+38% | ~+38% | ~+38% |
+
+### Run 5 Quarter Breakdown ✅ Current Best
+| Q | Period | Algo | Val Sharpe | Return | Portfolio |
+|---|--------|------|------------|--------|-----------|
+| 1 | May-Aug 2022 | A2C | -1.63 | +3.65% | $103,647 |
+| 2 | Aug-Oct 2022 | A2C | +1.96 | +5.70% | $109,549 |
+| 3 | Nov 22-Mar 23 | A2C | +0.85 | -0.66% | $108,822 |
+| 4 | Mar-Jun 2023 | A2C | -0.26 | +2.64% | $111,691 |
+| 5 | Jun-Aug 2023 | PPO | +0.21 | +0.47% | $112,217 |
+| 6 | Sep-Nov 2023 | DDPG | +2.94 | +1.05% | $113,396 |
+| 7 | Dec 23-Mar 24 | PPO | +4.45 | +4.43% | $118,423 |
+| 8 | Mar-Jun 2024 | PPO | +2.56 | -0.81% | $117,467 |
+| 9 | Jun-Sep 2024 | DDPG | +0.91 | +7.97% | $126,824 |
+| 10 | Sep-Dec 2024 | PPO | +3.17 | +5.87% | $134,265 |
+| 11 | Dec 2024 | DDPG | +2.97 | -0.52% | $133,563 |
+
+### Key Observations
+- DDPG filtered 6/11 quarters — threshold prevented all bad selections
+- Q6 and Q11 DDPG overfitting still present (high val return → low trade)
+- A2C dominated early bear market (Q1-Q4) — best capital preservation ever
+- PPO dominated recovery/bull phase (Q7, Q8, Q10) — strong trending
+- Q7 Sharpe +4.45 highest validation Sharpe across all runs
+- Q9 DDPG +7.97% — best DDPG quarter when filter let it through correctly
+- Bear market (Q1-Q5): +12.4% total — far better than all previous runs
+- Bull market (Q6-Q10): +19.4% — strong compounding from high base
+
+---
+
+## DDPG Behavior Analysis (Critical for Run 6)
+
+DDPG shows a bimodal pattern — excellent when genuinely trained,
+catastrophic when overfitting. The threshold fixes selection noise
+but a secondary return filter is needed for extreme overfitting:
+
+| Condition | Action | Evidence |
+|-----------|--------|---------|
+| DDPG Sharpe < 0.5 | Filter ✅ | Prevents Q4 Run 4 (-6.49%) |
+| DDPG Sharpe > 0.5, return normal | Select ✅ | Q9 Run 5 (+7.97%) |
+| DDPG Sharpe > 0.5, return extreme (3x best) | Still overfitting ❌ | Q6 (+13% → +1.05%) |
+
+**Run 6 fix:** Add secondary filter — if DDPG val return > 3x best
+PPO/A2C val return, treat as overfitting and don't select.
+
+---
+
+## Structural Market Patterns Observed
+
+After 5 runs these patterns are consistent enough to note:
+- **Q3 (Nov 22-Mar 23):** Always -0.66% to -1.26% except Run 2 (+3.11%)
+- **Q6 (Sep-Nov 23):** DDPG wins when selected but often overfits
+- **Q8 (Mar-Jun 24):** Always negative, structural market difficulty
+- **Q9-Q10 (Jun-Dec 24):** Always the strongest quarters, +4-8% each
+- **Q11:** Always near zero (only 19 trading days)
 
 ---
 
@@ -242,26 +230,30 @@ Priority fixes:
 - [x] Hard drawdown circuit breaker (-15%)
 - [x] Scaled timesteps per quarter (200k → 400k)
 - [x] Real-time training progress callback
+- [x] DDPG minimum Sharpe threshold (0.5)
+- [x] DDPG action noise derived from env.action_space.shape[-1]
 - [x] Full rolling results visualization with algorithm coloring
-- [x] Buy-and-hold benchmark comparison
 
 ## What's Next (in priority order)
 
-### Immediate
-1. **Run 3** with DDPG fix — expect +30%+ total return
+### Immediate — Run 6
+1. **DDPG extreme return filter** — if DDPG val return > 3x best
+   PPO/A2C val return, skip selection (overfitting signal)
 2. **ATR-based slippage** in trading_env.py
-3. **Weekly timeframe features** in features.py
+   - `slippage = base_cost + (atr_norm × 0.1)`
+3. **Extend data** — download 2025 data and extend test period
 
 ### Medium Term
-4. **LLM sentiment layer** (Phase 4)
-   - Financial news API → FinBERT or fine-tuned LLaMA
+4. **Weekly timeframe features** in features.py
+5. **Walk-forward validation** — average across multiple shorter windows
+6. **LLM sentiment layer** (Phase 4)
+   - Financial news → FinBERT or fine-tuned LLaMA
    - Anonymize tickers + dates, feed as state features
    - Reference: https://github.com/TauricResearch/TradingAgents
-   - Biggest remaining alpha source per the papers
 
 ### Long Term
-5. **Live paper trading** on Alpaca
-6. **Real money** — only after sustained paper trading outperformance
+7. **Live paper trading** on Alpaca
+8. **Real money** — only after sustained paper trading outperformance
 
 ---
 
@@ -274,10 +266,11 @@ Priority fixes:
 | Percentage changes not absolute prices | ✅ |
 | 63-day growing window retraining | ✅ |
 | Sharpe-based ensemble selection | ✅ |
-| PPO + A2C + DDPG ensemble | ⚠️ DDPG broken, fix ready |
+| PPO + A2C + DDPG ensemble | ✅ (with threshold) |
 | Anomaly bootstrapping | ✅ |
 | Turbulence detection | ✅ |
 | Hard drawdown circuit breaker | ✅ |
+| DDPG overfitting filter | ⚠️ Threshold only, need return filter |
 | ATR-based slippage modeling | ❌ Not wired in yet |
 | Weekly multi-timeframe features | ❌ Not started |
 | Walk-forward validation | ❌ Not started |
@@ -286,26 +279,28 @@ Priority fixes:
 ---
 
 ## Known Issues / Watch Outs
-- **DDPG broken** — `optimize_memory_usage=True` conflicts with
-  `handle_timeout_termination=True` in this SB3 version.
-  Fix: set both to False in make_agent()
-- **Validation-trading gap** — still present, walk-forward
-  validation will reduce it
-- **Bull market participation gap** — +24% vs +38% buy-and-hold.
-  DDPG fix and LLM layer should close this further
-- **Battery throttling** — keep plugged in during training runs
-- **WBA removed** — delisted from Dow, 29 stocks total
-- **websockets conflict** — alpaca-trade-api warning, harmless
+- **DDPG extreme validation return** — when DDPG shows +13-18% val
+  return with high Sharpe it's memorizing not generalizing. Secondary
+  return filter needed for Run 6.
+- **Q8 structural weakness** — Mar-Jun 2024 consistently negative
+  across all runs. Market pattern the ensemble can't handle yet.
+- **Q6 DDPG overfitting** — consistent across runs, same root cause
+  as above.
+- **Battery throttling** — always use powercfg commands and stay
+  plugged in. Throttling caused 326-minute DDPG run in Run 4 Q9.
+- **WBA removed** — delisted from Dow, 29 stocks total.
+- **websockets conflict** — alpaca-trade-api warning, harmless.
 
 ---
 
 ## How to Resume in a New Chat
 1. Share this HANDOFF.md
 2. State what to work on:
-   - "Run 3 with DDPG fix" 
+   - "Run 6 with DDPG return filter"
    - "Implement ATR slippage"
    - "Add weekly timeframe features"
    - "Start LLM sentiment layer"
+   - "Connect to Alpaca paper trading"
 
 ---
 
@@ -313,6 +308,10 @@ Priority fixes:
 ```bash
 # Activate environment (Windows)
 venv\Scripts\activate
+
+# Prevent sleep before long runs
+powercfg /change standby-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
 
 # Data pipeline
 python data/download.py
@@ -327,6 +326,10 @@ python training/rolling_train.py
 python evaluation/evaluate.py
 python evaluation/baseline.py
 python evaluation/rolling_evaluate.py
+
+# Restore sleep settings after run
+powercfg /change standby-timeout-ac 30
+powercfg /change monitor-timeout-ac 15
 
 # Git
 git add .
