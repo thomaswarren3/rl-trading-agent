@@ -21,11 +21,19 @@ from config.config import (
 )
 from envs.trading_env import StockTradingEnv
 
-# ── DDPG minimum Sharpe threshold ──────────────────────────────────────────────
-# DDPG is high-variance — only select it when it has genuinely learned something.
-# Below this threshold it's likely memorizing noise, not real patterns.
-# Run 4 Q4: DDPG selected at +0.16 Sharpe → traded -6.49% (worst quarter ever)
-DDPG_MIN_SHARPE = 0.5
+# ── DDPG Selection Filters ─────────────────────────────────────────────────────
+# DDPG is high-variance — needs two filters to be safe:
+#
+# Filter 1 — Minimum Sharpe (prevents noise-level selection)
+# Run 4 Q4: DDPG selected at +0.16 Sharpe → traded -6.49% (worst ever)
+#
+# Filter 2 — Maximum return ratio (prevents extreme overfitting)
+# Run 4 Q6: DDPG val +13.01% → traded +0.72% (18x gap)
+# Run 5 Q6: DDPG val +13.21% → traded +1.05% (12x gap)
+# Run 5 Q11: DDPG val +18.80% → traded -0.52%
+# When DDPG val return >> PPO/A2C val return, it's memorizing not learning
+DDPG_MIN_SHARPE       = 0.5   # minimum Sharpe to be eligible for selection
+DDPG_MAX_RETURN_RATIO = 3.0   # max ratio of DDPG return vs best PPO/A2C return
 
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
@@ -233,8 +241,7 @@ def rolling_train(
       1. Train all agents on growing window of historical data
       2. Bootstrap anomaly periods into training
       3. Validate each agent on the next 63 days
-      4. Select best agent by Sharpe ratio
-         - DDPG requires minimum Sharpe of 0.5 to be eligible
+      4. Select best agent by Sharpe ratio with two-stage DDPG filter
       5. Apply hard drawdown circuit breaker (-15%)
       6. Trade with selected agent for the following quarter
       7. Roll forward and repeat
@@ -252,7 +259,7 @@ def rolling_train(
     print(f"Trading period: {start_date} to {end_date}")
     print(f"Algorithms:     {algos}")
     print(f"Base timesteps: {train_timesteps:,}")
-    print(f"DDPG min Sharpe threshold: {DDPG_MIN_SHARPE}")
+    print(f"DDPG min Sharpe: {DDPG_MIN_SHARPE} | max return ratio: {DDPG_MAX_RETURN_RATIO}x")
     print("=" * 60)
 
     # Get all unique sorted trading dates
@@ -379,32 +386,52 @@ def rolling_train(
             cursor = trade_start_idx
             continue
 
-        # ── Select best agent by Sharpe ────────────────────────────────
-        # DDPG requires minimum Sharpe threshold to be eligible for selection.
-        # Below threshold it's likely overfitting to validation noise.
+        # ── Select best agent by Sharpe — two-stage DDPG filter ────────
         raw_best = max(val_results, key=lambda a: val_results[a]["sharpe"])
+
+        # Get best non-DDPG return for ratio check
+        non_ddpg_returns = [
+            m["return"] for a, m in val_results.items() if a != "DDPG"
+        ]
+        best_non_ddpg_return = max(non_ddpg_returns) if non_ddpg_returns else 0
+
+        def ddpg_is_eligible(metrics):
+            """Two-stage DDPG filter."""
+            # Stage 1: minimum Sharpe
+            if metrics["sharpe"] < DDPG_MIN_SHARPE:
+                return False
+            # Stage 2: return ratio — only when non-DDPG return is positive
+            if best_non_ddpg_return > 0:
+                ratio = metrics["return"] / best_non_ddpg_return
+                if ratio > DDPG_MAX_RETURN_RATIO:
+                    return False
+            return True
 
         filtered_results = {
             a: m for a, m in val_results.items()
-            if a != "DDPG" or m["sharpe"] >= DDPG_MIN_SHARPE
+            if a != "DDPG" or ddpg_is_eligible(m)
         }
 
-        # If all algorithms filtered (unlikely), fall back to full results
+        # Fallback if everything filtered
         if not filtered_results:
-            print(f"  ⚠️  All algorithms below threshold, using full results")
+            print(f"  ⚠️  All algorithms filtered, using full results")
             filtered_results = val_results
 
         best_algo   = max(filtered_results, key=lambda a: filtered_results[a]["sharpe"])
         best_sharpe = val_results[best_algo]["sharpe"]
         best_model  = trained_models[best_algo]
 
-        # Log if DDPG was filtered out
+        # Log filter actions
         if raw_best == "DDPG" and best_algo != "DDPG":
-            raw_sharpe = val_results["DDPG"]["sharpe"]
-            print(
-                f"  ⚠️  DDPG filtered (Sharpe {raw_sharpe:+.4f} < "
-                f"threshold {DDPG_MIN_SHARPE}), using {best_algo} instead"
-            )
+            ddpg_sharpe = val_results["DDPG"]["sharpe"]
+            ddpg_return = val_results["DDPG"]["return"]
+            if ddpg_sharpe < DDPG_MIN_SHARPE:
+                reason = f"Sharpe {ddpg_sharpe:+.4f} < min {DDPG_MIN_SHARPE}"
+            else:
+                ratio  = ddpg_return / best_non_ddpg_return \
+                         if best_non_ddpg_return > 0 else 0
+                reason = f"return ratio {ratio:.1f}x > max {DDPG_MAX_RETURN_RATIO}x"
+            print(f"  ⚠️  DDPG filtered ({reason}), using {best_algo} instead")
 
         print(f"\n  ✅ Selected: {best_algo} (Sharpe: {best_sharpe:+.4f})")
 
