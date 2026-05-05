@@ -14,7 +14,7 @@ TRAIN_END   = "2021-12-31"
 VAL_START   = "2022-01-01"
 VAL_END     = "2022-12-31"
 TEST_START  = "2023-01-01"
-TEST_END    = "2024-12-31"
+TEST_END    = "2025-12-31"
 
 # ── Rolling Window Parameters ────────────────────────────────
 ROLLING_WINDOW_DAYS    = 20

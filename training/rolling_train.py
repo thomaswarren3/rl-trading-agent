@@ -33,7 +33,7 @@ from envs.trading_env import StockTradingEnv
 # Run 5 Q11: DDPG val +18.80% → traded -0.52%
 # When DDPG val return >> PPO/A2C val return, it's memorizing not learning
 DDPG_MIN_SHARPE       = 0.5   # minimum Sharpe to be eligible for selection
-DDPG_MAX_RETURN_RATIO = 3.0   # max ratio of DDPG return vs best PPO/A2C return
+DDPG_MAX_RETURN_RATIO = 4.0   # max ratio of DDPG return vs best PPO/A2C return
 
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
@@ -540,7 +540,7 @@ def main():
     portfolio_values, trade_dates, quarter_log = rolling_train(
         full_df         = full_df,
         start_date      = "2022-01-01",
-        end_date        = "2024-12-31",
+        end_date        = "2025-12-31",
         algos           = ["PPO", "A2C", "DDPG"],
         train_timesteps = 200_000,
     )
