@@ -22,18 +22,22 @@ from config.config import (
 from envs.trading_env import StockTradingEnv
 
 # ── DDPG Selection Filters ─────────────────────────────────────────────────────
-# DDPG is high-variance — needs two filters to be safe:
+# DDPG is high-variance — needs three filters to be safe:
 #
 # Filter 1 — Minimum Sharpe (prevents noise-level selection)
-# Run 4 Q4: DDPG selected at +0.16 Sharpe → traded -6.49% (worst ever)
+# Run 4 Q4: DDPG +0.16 Sharpe → -6.49%
 #
-# Filter 2 — Maximum return ratio (prevents extreme overfitting)
-# Run 4 Q6: DDPG val +13.01% → traded +0.72% (18x gap)
-# Run 5 Q6: DDPG val +13.21% → traded +1.05% (12x gap)
-# Run 5 Q11: DDPG val +18.80% → traded -0.52%
-# When DDPG val return >> PPO/A2C val return, it's memorizing not learning
-DDPG_MIN_SHARPE       = 0.5   # minimum Sharpe to be eligible for selection
-DDPG_MAX_RETURN_RATIO = 4.0   # max ratio of DDPG return vs best PPO/A2C return
+# Filter 2 — Maximum return ratio vs best non-DDPG (prevents overfitting)
+# Run 6 Q6: 14.9x ratio → DDPG would have overfitted
+# Run 7 Q6: 14.9x ratio → correctly filtered
+#
+# Filter 3 — Strict threshold when all others negative (new in Run 8)
+# Run 7 Q4: PPO/A2C both negative, DDPG +0.56 Sharpe → selected → -9.66%
+# When DDPG is only positive algo, require Sharpe > 1.0 — it's almost
+# certainly memorizing the validation window not learning real patterns
+DDPG_MIN_SHARPE         = 0.5   # Filter 1: min Sharpe for eligibility
+DDPG_MAX_RETURN_RATIO   = 4.0   # Filter 2: max ratio vs best PPO/A2C return
+DDPG_ISOLATED_MIN_SHARPE = 1.0  # Filter 3: min Sharpe when all others negative
 
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
@@ -59,17 +63,19 @@ def get_anomaly_dates(full_df):
     """
     Returns a dataframe of anomalous market periods to bootstrap into training.
     Adding a second copy of these periods upweights them so agents don't forget
-    how to handle crashes and bear markets — fixes catastrophic forgetting.
+    how to handle crashes and bear markets.
     """
     anomalies = [
         ("2020-02-01", "2020-05-01"),  # COVID crash and recovery
         ("2022-01-01", "2022-10-01"),  # rate hike bear market
+        ("2025-01-01", "2025-04-01"),  # tariff shock (new)
     ]
     frames = []
     for start, end in anomalies:
         mask = (full_df["date"] >= pd.Timestamp(start)) & \
                (full_df["date"] <= pd.Timestamp(end))
-        frames.append(full_df[mask])
+        if mask.any():
+            frames.append(full_df[mask])
     return pd.concat(frames, ignore_index=True) if frames else None
 
 
@@ -150,7 +156,6 @@ def make_agent(algo_name, env, n_stocks):
         )
 
     elif algo_name == "DDPG":
-        # Derive action dimensions from env to avoid shape mismatches
         n_actions    = env.action_space.shape[-1]
         action_noise = NormalActionNoise(
             mean  = np.zeros(n_actions),
@@ -237,21 +242,14 @@ def rolling_train(
     """
     Implements the quarterly rolling retrain loop from the papers.
 
-    For each quarter:
-      1. Train all agents on growing window of historical data
-      2. Bootstrap anomaly periods into training
-      3. Validate each agent on the next 63 days
-      4. Select best agent by Sharpe ratio with two-stage DDPG filter
-      5. Apply hard drawdown circuit breaker (-15%)
-      6. Trade with selected agent for the following quarter
-      7. Roll forward and repeat
+    DDPG Three-Stage Filter:
+      Stage 1: Sharpe >= DDPG_MIN_SHARPE (0.5)
+      Stage 2: Return ratio <= DDPG_MAX_RETURN_RATIO (4.0x vs best PPO/A2C)
+      Stage 3: When all non-DDPG algorithms negative, require Sharpe >= 1.0
 
     NOTE: Before running, prevent Windows sleep with:
         powercfg /change standby-timeout-ac 0
         powercfg /change monitor-timeout-ac 0
-    Restore after with:
-        powercfg /change standby-timeout-ac 30
-        powercfg /change monitor-timeout-ac 15
     """
 
     print("=" * 60)
@@ -259,15 +257,15 @@ def rolling_train(
     print(f"Trading period: {start_date} to {end_date}")
     print(f"Algorithms:     {algos}")
     print(f"Base timesteps: {train_timesteps:,}")
-    print(f"DDPG min Sharpe: {DDPG_MIN_SHARPE} | max return ratio: {DDPG_MAX_RETURN_RATIO}x")
+    print(f"DDPG filters: Sharpe>={DDPG_MIN_SHARPE} | "
+          f"ratio<={DDPG_MAX_RETURN_RATIO}x | "
+          f"isolated>={DDPG_ISOLATED_MIN_SHARPE}")
     print("=" * 60)
 
-    # Get all unique sorted trading dates
     all_dates = sorted(full_df["date"].unique())
     all_dates = [d for d in all_dates
                  if pd.Timestamp(d) <= pd.Timestamp(end_date)]
 
-    # Find start index
     start_ts  = pd.Timestamp(start_date)
     start_idx = next(
         (i for i, d in enumerate(all_dates)
@@ -278,14 +276,11 @@ def rolling_train(
        start_idx < TRAIN_WINDOW_DAYS + VALIDATION_WINDOW_DAYS:
         raise ValueError(
             f"Not enough history before {start_date}. "
-            f"Need at least "
-            f"{TRAIN_WINDOW_DAYS + VALIDATION_WINDOW_DAYS} days."
+            f"Need at least {TRAIN_WINDOW_DAYS + VALIDATION_WINDOW_DAYS} days."
         )
 
-    # Pre-compute anomaly data once outside the loop
     anomaly_df = get_anomaly_dates(full_df)
 
-    # ── Results tracking ───────────────────────────────────────────────
     all_portfolio_values = [INITIAL_CAPITAL]
     all_trade_dates      = []
     quarter_log          = []
@@ -296,17 +291,13 @@ def rolling_train(
     while cursor < len(all_dates):
         quarter_num += 1
 
-        # ── Define windows ─────────────────────────────────────────────
         train_end_idx   = cursor
-        train_start_idx = 0  # growing window
+        train_start_idx = 0
 
-        val_start_idx = cursor
-        val_end_idx   = min(cursor + VALIDATION_WINDOW_DAYS, len(all_dates))
-
+        val_start_idx   = cursor
+        val_end_idx     = min(cursor + VALIDATION_WINDOW_DAYS, len(all_dates))
         trade_start_idx = val_end_idx
-        trade_end_idx   = min(
-            val_end_idx + TRAIN_WINDOW_DAYS, len(all_dates)
-        )
+        trade_end_idx   = min(val_end_idx + TRAIN_WINDOW_DAYS, len(all_dates))
 
         if val_end_idx >= len(all_dates):
             print(f"\nQ{quarter_num}: Not enough data for validation, stopping.")
@@ -319,7 +310,6 @@ def rolling_train(
         val_dates   = all_dates[val_start_idx:val_end_idx]
         trade_dates = all_dates[trade_start_idx:trade_end_idx]
 
-        # Scale timesteps with quarter number
         scaled_timesteps = min(
             train_timesteps + (quarter_num * 10_000),
             400_000
@@ -333,12 +323,10 @@ def rolling_train(
         print(f"  Trade:  {trade_dates[0]}  →  {trade_dates[-1]}  ({len(trade_dates)} days)")
         print(f"  Timesteps this quarter: {scaled_timesteps:,}")
 
-        # Slice dataframes
         train_df = full_df[full_df["date"].isin(train_dates)].copy()
         val_df   = full_df[full_df["date"].isin(val_dates)].copy()
         trade_df = full_df[full_df["date"].isin(trade_dates)].copy()
 
-        # ── Bootstrap anomaly periods ──────────────────────────────────
         if anomaly_df is not None:
             anomaly_in_window = anomaly_df[
                 anomaly_df["date"].isin(train_dates)
@@ -350,7 +338,6 @@ def rolling_train(
                 ).sort_values(["date", "ticker"]).reset_index(drop=True)
                 print(f"  Bootstrapped {len(anomaly_in_window)} anomaly rows")
 
-        # ── Train all agents ───────────────────────────────────────────
         print(f"\n  Training {len(algos)} agents ({scaled_timesteps:,} steps each)...")
         trained_models = {}
         val_results    = {}
@@ -367,7 +354,6 @@ def rolling_train(
                 print(f"    {algo} FAILED: {e}")
                 continue
 
-        # ── Validate all agents ────────────────────────────────────────
         print(f"\n  Validating on {val_dates[0]} → {val_dates[-1]}...")
         for algo, model in trained_models.items():
             try:
@@ -386,24 +372,27 @@ def rolling_train(
             cursor = trade_start_idx
             continue
 
-        # ── Select best agent by Sharpe — two-stage DDPG filter ────────
+        # ── Three-Stage DDPG Filter ────────────────────────────────────
         raw_best = max(val_results, key=lambda a: val_results[a]["sharpe"])
 
-        # Get best non-DDPG return for ratio check
         non_ddpg_returns = [
             m["return"] for a, m in val_results.items() if a != "DDPG"
         ]
         best_non_ddpg_return = max(non_ddpg_returns) if non_ddpg_returns else 0
+        all_non_ddpg_negative = all(r <= 0 for r in non_ddpg_returns)
 
         def ddpg_is_eligible(metrics):
-            """Two-stage DDPG filter."""
             # Stage 1: minimum Sharpe
             if metrics["sharpe"] < DDPG_MIN_SHARPE:
                 return False
-            # Stage 2: return ratio — only when non-DDPG return is positive
+            # Stage 2: return ratio (only when non-DDPG positive)
             if best_non_ddpg_return > 0:
                 ratio = metrics["return"] / best_non_ddpg_return
                 if ratio > DDPG_MAX_RETURN_RATIO:
+                    return False
+            # Stage 3: isolated positive DDPG requires higher Sharpe
+            elif all_non_ddpg_negative and metrics["return"] > 0:
+                if metrics["sharpe"] < DDPG_ISOLATED_MIN_SHARPE:
                     return False
             return True
 
@@ -412,7 +401,6 @@ def rolling_train(
             if a != "DDPG" or ddpg_is_eligible(m)
         }
 
-        # Fallback if everything filtered
         if not filtered_results:
             print(f"  ⚠️  All algorithms filtered, using full results")
             filtered_results = val_results
@@ -423,12 +411,15 @@ def rolling_train(
 
         # Log filter actions
         if raw_best == "DDPG" and best_algo != "DDPG":
-            ddpg_sharpe = val_results["DDPG"]["sharpe"]
-            ddpg_return = val_results["DDPG"]["return"]
-            if ddpg_sharpe < DDPG_MIN_SHARPE:
-                reason = f"Sharpe {ddpg_sharpe:+.4f} < min {DDPG_MIN_SHARPE}"
+            ddpg_m = val_results["DDPG"]
+            if ddpg_m["sharpe"] < DDPG_MIN_SHARPE:
+                reason = f"Sharpe {ddpg_m['sharpe']:+.4f} < min {DDPG_MIN_SHARPE}"
+            elif all_non_ddpg_negative and ddpg_m["return"] > 0 \
+                    and ddpg_m["sharpe"] < DDPG_ISOLATED_MIN_SHARPE:
+                reason = (f"isolated positive (all others negative), "
+                          f"Sharpe {ddpg_m['sharpe']:+.4f} < {DDPG_ISOLATED_MIN_SHARPE}")
             else:
-                ratio  = ddpg_return / best_non_ddpg_return \
+                ratio  = ddpg_m["return"] / best_non_ddpg_return \
                          if best_non_ddpg_return > 0 else 0
                 reason = f"return ratio {ratio:.1f}x > max {DDPG_MAX_RETURN_RATIO}x"
             print(f"  ⚠️  DDPG filtered ({reason}), using {best_algo} instead")
@@ -445,17 +436,17 @@ def rolling_train(
             )
             cursor = trade_start_idx
             quarter_log.append({
-                "quarter":         quarter_num,
-                "trade_start":     str(trade_dates[0]),
-                "trade_end":       str(trade_dates[-1]),
-                "best_algo":       "CASH",
-                "val_sharpe":      best_sharpe,
-                "quarter_return":  0.0,
+                "quarter":        quarter_num,
+                "trade_start":    str(trade_dates[0]),
+                "trade_end":      str(trade_dates[-1]),
+                "best_algo":      "CASH",
+                "val_sharpe":     best_sharpe,
+                "quarter_return": 0.0,
                 "portfolio_value": current_value,
             })
             continue
 
-        # ── Trade with selected agent ──────────────────────────────────
+        # ── Trade ──────────────────────────────────────────────────────
         print(f"  Trading {trade_dates[0]} → {trade_dates[-1]}...")
         try:
             trade_values, final_info = trade_quarter(best_model, trade_df)
@@ -477,12 +468,12 @@ def rolling_train(
             )
 
             quarter_log.append({
-                "quarter":         quarter_num,
-                "trade_start":     str(trade_dates[0]),
-                "trade_end":       str(trade_dates[-1]),
-                "best_algo":       best_algo,
-                "val_sharpe":      best_sharpe,
-                "quarter_return":  quarter_return,
+                "quarter":        quarter_num,
+                "trade_start":    str(trade_dates[0]),
+                "trade_end":      str(trade_dates[-1]),
+                "best_algo":      best_algo,
+                "val_sharpe":     best_sharpe,
+                "quarter_return": quarter_return,
                 "portfolio_value": current_value,
             })
 
