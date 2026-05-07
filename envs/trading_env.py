@@ -184,7 +184,7 @@ class StockTradingEnv(gym.Env):
                     # ATR-based slippage — more volatile stocks cost more to trade
                     atr_idx         = FEATURE_COLUMNS.index("atr_normalized")
                     atr_norm        = self.feature_array[self.current_step, i, atr_idx]
-                    slippage        = TRANSACTION_COST + (atr_norm * 0.1)
+                    slippage        = TRANSACTION_COST + (atr_norm * 0.05)
                     transaction_fee = sale_value * slippage
                     self.balance   += sale_value - transaction_fee
                     self.holdings[i] -= shares_to_sell
@@ -194,7 +194,7 @@ class StockTradingEnv(gym.Env):
             if shares > 0:
                 atr_idx        = FEATURE_COLUMNS.index("atr_normalized")
                 atr_norm       = self.feature_array[self.current_step, i, atr_idx]
-                slippage       = TRANSACTION_COST + (atr_norm * 0.1)
+                slippage       = TRANSACTION_COST + (atr_norm * 0.05)
                 cost_per_share = prices[i] * (1 + slippage)
                 if cost_per_share <= 0 or self.balance <= 0:
                     continue
