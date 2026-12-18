@@ -1,8 +1,8 @@
 finrl==0.3.7
 stable-baselines3==2.3.2
 gymnasium==0.29.1
-yfinance==0.2.40
-pandas==2.1.4
+yfinance==1.3.0
+pandas==2.2.3
 numpy==1.26.4
 matplotlib==3.8.2
 alpaca-trade-api==3.0.2
@@ -14,4 +14,6 @@ tensorboard==2.16.2
 exchange_calendars
 wrds
 stockstats
-gymnasium
+lightgbm==4.7.0
+scipy==1.15.3
+requests

@@ -111,12 +111,17 @@ class StockTradingEnv(gym.Env):
         self.close_array = np.zeros(
             (self.n_days, self.n_stocks), dtype=np.float32
         )
+        # Shape: (n_days, n_stocks) — open prices for order fills
+        self.open_array = np.zeros(
+            (self.n_days, self.n_stocks), dtype=np.float32
+        )
 
         for _, row in self.df.iterrows():
             d_idx = self.date_to_idx[row["date"]]
             t_idx = self.ticker_to_idx[row["ticker"]]
             self.feature_array[d_idx, t_idx] = [row[f] for f in FEATURE_COLUMNS]
             self.close_array[d_idx, t_idx]   = row["close"]
+            self.open_array[d_idx, t_idx]    = row["open"]
 
     def _get_observation(self):
         """Builds the observation vector for the current step."""
@@ -155,16 +160,25 @@ class StockTradingEnv(gym.Env):
         returns = self.feature_array[self.current_step, :, 0]  # returns column
         return float(np.mean(np.abs(returns)))
 
+    def _slippage(self, i):
+        """ATR-based cost rate — more volatile stocks cost more to trade."""
+        atr_idx  = FEATURE_COLUMNS.index("atr_normalized")
+        atr_norm = self.feature_array[self.current_step, i, atr_idx]
+        return TRANSACTION_COST + (atr_norm * 0.05)
+
     def step(self, action):
         """
         Execute one trading step.
+        The agent observes day t's close; orders fill at day t+1's open,
+        and the portfolio is valued at day t+1's close. Trading at the
+        same close the features were computed from isn't achievable live.
         1. Clip actions to valid range
         2. Execute sells first (free up cash)
         3. Execute buys (limited by available cash)
         4. Calculate reward as log return
         5. Move to next day
         """
-        prices = self._get_current_prices()
+        prices = self.open_array[self.current_step + 1]
 
         # Clip and round actions to integers
         action = np.clip(action, -H_MAX, H_MAX)
@@ -181,33 +195,30 @@ class StockTradingEnv(gym.Env):
                 shares_to_sell = min(abs(shares), int(self.holdings[i]))
                 if shares_to_sell > 0:
                     sale_value      = shares_to_sell * prices[i]
-                    # ATR-based slippage — more volatile stocks cost more to trade
-                    atr_idx         = FEATURE_COLUMNS.index("atr_normalized")
-                    atr_norm        = self.feature_array[self.current_step, i, atr_idx]
-                    slippage        = TRANSACTION_COST + (atr_norm * 0.05)
-                    transaction_fee = sale_value * slippage
+                    transaction_fee = sale_value * self._slippage(i)
                     self.balance   += sale_value - transaction_fee
                     self.holdings[i] -= shares_to_sell
 
         # ── Execute Buys ───────────────────────────────────────────────
         for i, shares in enumerate(action):
             if shares > 0:
-                atr_idx        = FEATURE_COLUMNS.index("atr_normalized")
-                atr_norm       = self.feature_array[self.current_step, i, atr_idx]
-                slippage       = TRANSACTION_COST + (atr_norm * 0.05)
+                slippage       = self._slippage(i)
                 cost_per_share = prices[i] * (1 + slippage)
                 if cost_per_share <= 0 or self.balance <= 0:
                     continue
                 max_affordable  = int(self.balance // cost_per_share)
                 shares_to_buy   = min(shares, max_affordable)
                 if shares_to_buy > 0:
+                    # Same ATR slippage as sells (buys used to pay only the base fee)
                     total_cost        = shares_to_buy * prices[i]
-                    transaction_fee   = total_cost * TRANSACTION_COST
+                    transaction_fee   = total_cost * slippage
                     self.balance     -= total_cost + transaction_fee
                     self.holdings[i] += shares_to_buy
 
         # ── Calculate Reward ───────────────────────────────────────────
-        new_value = self._calculate_portfolio_value(prices)
+        new_value = self._calculate_portfolio_value(
+            self.close_array[self.current_step + 1]
+        )
 
         # Log return reward — scale invariant, handles profit/loss symmetrically
         if self.prev_value > 0:
@@ -222,6 +233,8 @@ class StockTradingEnv(gym.Env):
         self.value_history.append(new_value)
 
         # ── Move to Next Step ──────────────────────────────────────────
+        # Each step values the portfolio at the next day's close, so the
+        # final step lands on the last day and every day is counted
         self.current_step += 1
         terminated = self.current_step >= self.n_days - 1
         truncated  = False

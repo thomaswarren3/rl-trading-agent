@@ -1,13 +1,16 @@
 # training/rolling_train.py
 
+import argparse
 import pandas as pd
 import numpy as np
 import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import torch
 from stable_baselines3 import PPO, A2C, DDPG
 from stable_baselines3.common.vec_env import DummyVecEnv
 from stable_baselines3.common.noise import NormalActionNoise
@@ -39,6 +42,30 @@ DDPG_MIN_SHARPE         = 0.5   # Filter 1: min Sharpe for eligibility
 DDPG_MAX_RETURN_RATIO   = 4.0   # Filter 2: max ratio vs best PPO/A2C return
 DDPG_ISOLATED_MIN_SHARPE = 1.0  # Filter 3: min Sharpe when all others negative
 
+# ── Speed ──────────────────────────────────────────────────────────────────────
+# These nets are tiny, so per-step overhead dominates. Benchmarked on the
+# RTX 4050 laptop: PPO/A2C run fastest on one CPU thread (17/11 min per 210k
+# steps vs 24/23 on CUDA); DDPG's gradient updates are faster on CUDA.
+# Distribution argument checks only validate inputs, so turning them off
+# doesn't change results.
+DEVICES = {"PPO": "cpu", "A2C": "cpu", "DDPG": "cuda"}
+torch.distributions.Distribution.set_default_validate_args(False)
+
+ALGO_CLASSES = {"PPO": PPO, "A2C": A2C, "DDPG": DDPG}
+
+
+def keep_awake():
+    """
+    Asks Windows not to sleep while this process runs. Idle sleep only
+    counts mouse/keyboard input, so a long run otherwise stalls when the
+    laptop's sleep timer fires. The request ends when the process exits;
+    the screen can still turn off.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
 def calculate_sharpe(value_history, risk_free_rate=0.02):
@@ -58,25 +85,10 @@ def calculate_max_drawdown(value_history):
     return float(np.min(drawdown))
 
 
-# ── Anomaly Bootstrapping ──────────────────────────────────────────────────────
-def get_anomaly_dates(full_df):
-    """
-    Returns a dataframe of anomalous market periods to bootstrap into training.
-    Adding a second copy of these periods upweights them so agents don't forget
-    how to handle crashes and bear markets.
-    """
-    anomalies = [
-        ("2020-02-01", "2020-05-01"),  # COVID crash and recovery
-        ("2022-01-01", "2022-10-01"),  # rate hike bear market
-        ("2025-01-01", "2025-04-01"),  # tariff shock (new)
-    ]
-    frames = []
-    for start, end in anomalies:
-        mask = (full_df["date"] >= pd.Timestamp(start)) & \
-               (full_df["date"] <= pd.Timestamp(end))
-        if mask.any():
-            frames.append(full_df[mask])
-    return pd.concat(frames, ignore_index=True) if frames else None
+# ── Anomaly Bootstrapping — removed ───────────────────────────────────────────
+# Runs 1-8 appended duplicate rows for crash periods, but StockTradingEnv
+# indexes by unique date, so the duplicates overwrote identical cells and
+# had no effect. Removing it keeps the behaviour that produced those runs.
 
 
 # ── Environment Factory ────────────────────────────────────────────────────────
@@ -111,13 +123,14 @@ class ProgressCallback(BaseCallback):
                 f"{self.n_calls:>7,}/{self.total_steps:,} "
                 f"({pct:.0f}%) | "
                 f"Elapsed: {elapsed//60}m {elapsed%60}s | "
-                f"ETA: {eta_mins}m"
+                f"ETA: {eta_mins}m",
+                flush=True,
             )
         return True
 
 
 # ── Agent Factory ──────────────────────────────────────────────────────────────
-def make_agent(algo_name, env, n_stocks):
+def make_agent(algo_name, env, n_stocks, seed=None, ddpg_train_freq=1, ddpg_gradient_steps=1):
     """Creates a fresh agent of the given algorithm type."""
 
     if algo_name == "PPO":
@@ -134,7 +147,8 @@ def make_agent(algo_name, env, n_stocks):
             ent_coef      = 0.05,
             vf_coef       = 0.5,
             max_grad_norm = 0.5,
-            device        = "cuda",
+            device        = DEVICES["PPO"],
+            seed          = seed,
             verbose       = 0,
             policy_kwargs = dict(net_arch=[256, 256, 128])
         )
@@ -150,7 +164,8 @@ def make_agent(algo_name, env, n_stocks):
             ent_coef      = 0.05,
             vf_coef       = 0.5,
             max_grad_norm = 0.5,
-            device        = "cuda",
+            device        = DEVICES["A2C"],
+            seed          = seed,
             verbose       = 0,
             policy_kwargs = dict(net_arch=[256, 256, 128])
         )
@@ -169,7 +184,12 @@ def make_agent(algo_name, env, n_stocks):
             gamma         = 0.99,
             buffer_size   = 100_000,
             action_noise  = action_noise,
-            device        = "cuda",
+            # SB3 default is one gradient update per env step, which made
+            # DDPG ~70% of run time. train_freq=4 cuts that ~3x.
+            train_freq     = ddpg_train_freq,
+            gradient_steps = ddpg_gradient_steps,
+            device        = DEVICES["DDPG"],
+            seed          = seed,
             verbose       = 0,
             policy_kwargs = dict(net_arch=[256, 256, 128])
         )
@@ -178,11 +198,11 @@ def make_agent(algo_name, env, n_stocks):
 
 
 # ── Train One Agent ────────────────────────────────────────────────────────────
-def train_agent(algo_name, train_df, timesteps=200_000):
+def train_agent(algo_name, train_df, timesteps=200_000, seed=None, **agent_kwargs):
     """Trains a single agent on the given dataframe."""
     env      = make_env(train_df, mode="train")
     n_stocks = train_df["ticker"].nunique()
-    model    = make_agent(algo_name, env, n_stocks)
+    model    = make_agent(algo_name, env, n_stocks, seed=seed, **agent_kwargs)
     callback = ProgressCallback(algo_name, timesteps, print_freq=50_000)
     model.learn(
         total_timesteps = timesteps,
@@ -231,6 +251,41 @@ def trade_quarter(model, trade_df):
     return env.value_history, info
 
 
+# ── One Algorithm, One Quarter ─────────────────────────────────────────────────
+def fit_and_evaluate(algo, train_df, val_df, trade_df, timesteps, seed,
+                     model_path, agent_kwargs):
+    """
+    Trains one algorithm, validates it, and also runs it over the trade
+    quarter. Only the selected algorithm's trade result counts toward the
+    portfolio; the others are logged so the selection rule itself can be
+    tested afterwards (does picking by last quarter beat always-PPO?).
+    Runs in its own process, so the three algorithms train in parallel.
+    """
+    torch.set_num_threads(1)
+    try:
+        t_start = datetime.now()
+        model   = train_agent(algo, train_df, timesteps, seed, **agent_kwargs)
+        minutes = (datetime.now() - t_start).seconds // 60
+        model.save(model_path)
+        trade_values, _ = trade_quarter(model, trade_df)
+        return {
+            "algo":         algo,
+            "minutes":      minutes,
+            "val":          validate_agent(model, val_df),
+            "trade_values": trade_values,
+            "model_path":   model_path,
+        }
+    except Exception as e:
+        return {"algo": algo, "error": repr(e)}
+
+
+def write_log(quarter_log, log_path):
+    """Saves the quarter log after every quarter so a crash loses nothing."""
+    if log_path:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        pd.DataFrame(quarter_log).to_csv(log_path, index=False)
+
+
 # ── Main Rolling Train Loop ────────────────────────────────────────────────────
 def rolling_train(
     full_df,
@@ -238,6 +293,12 @@ def rolling_train(
     end_date,
     algos           = ["PPO", "A2C", "DDPG"],
     train_timesteps = 200_000,
+    seed            = None,
+    model_dir       = "models/rolling/scratch",
+    log_path        = None,
+    workers         = 3,
+    agent_kwargs    = None,
+    resume_log      = None,
 ):
     """
     Implements the quarterly rolling retrain loop from the papers.
@@ -279,14 +340,18 @@ def rolling_train(
             f"Need at least {TRAIN_WINDOW_DAYS + VALIDATION_WINDOW_DAYS} days."
         )
 
-    anomaly_df = get_anomaly_dates(full_df)
-
     all_portfolio_values = [INITIAL_CAPITAL]
     all_trade_dates      = []
     quarter_log          = []
     current_value        = INITIAL_CAPITAL
+    peak_value           = INITIAL_CAPITAL
     quarter_num          = 0
     cursor               = start_idx
+    agent_kwargs         = agent_kwargs or {}
+    os.makedirs(model_dir, exist_ok=True)
+
+    # One process per algorithm. workers=1 runs them one after another.
+    pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
 
     while cursor < len(all_dates):
         quarter_num += 1
@@ -302,7 +367,8 @@ def rolling_train(
         if val_end_idx >= len(all_dates):
             print(f"\nQ{quarter_num}: Not enough data for validation, stopping.")
             break
-        if trade_start_idx >= len(all_dates):
+        # The env needs at least two days (fill at t+1's open)
+        if trade_start_idx >= len(all_dates) - 1:
             print(f"\nQ{quarter_num}: Not enough data for trading, stopping.")
             break
 
@@ -327,45 +393,74 @@ def rolling_train(
         val_df   = full_df[full_df["date"].isin(val_dates)].copy()
         trade_df = full_df[full_df["date"].isin(trade_dates)].copy()
 
-        if anomaly_df is not None:
-            anomaly_in_window = anomaly_df[
-                anomaly_df["date"].isin(train_dates)
-            ]
-            if len(anomaly_in_window) > 0:
-                train_df = pd.concat(
-                    [train_df, anomaly_in_window],
-                    ignore_index=True
-                ).sort_values(["date", "ticker"]).reset_index(drop=True)
-                print(f"  Bootstrapped {len(anomaly_in_window)} anomaly rows")
+        # ── Resume: replay a quarter that already finished ─────────────
+        # Re-runs the saved model over its trade quarter instead of
+        # retraining. Predictions are deterministic, so this rebuilds the
+        # daily portfolio history exactly; the check below confirms it.
+        if resume_log is not None and quarter_num <= len(resume_log):
+            row = resume_log[quarter_num - 1]
+            if row["best_algo"] == "CASH":
+                print(f"  Replayed: held cash")
+                peak_value = current_value
+            else:
+                algo   = row["best_algo"]
+                model  = ALGO_CLASSES[algo].load(row["model_path"], device=DEVICES[algo])
+                values, _ = trade_quarter(model, trade_df)
+                scaled = [v * current_value / INITIAL_CAPITAL for v in values[1:]]
+                all_portfolio_values.extend(scaled)
+                all_trade_dates.extend(trade_dates[1:1 + len(scaled)])
+                ret = (scaled[-1] / current_value - 1) * 100
+                if abs(ret - row["quarter_return"]) > 1e-6:
+                    raise RuntimeError(
+                        f"Replay of Q{quarter_num} gave {ret:+.4f}%, "
+                        f"log says {row['quarter_return']:+.4f}%"
+                    )
+                current_value = scaled[-1]
+                peak_value    = max(peak_value, max(scaled))
+                print(f"  Replayed {algo}: {ret:+.2f}% (matches log)")
+            quarter_log.append(row)
+            cursor = trade_start_idx
+            continue
 
         print(f"\n  Training {len(algos)} agents ({scaled_timesteps:,} steps each)...")
-        trained_models = {}
-        val_results    = {}
+        jobs = [
+            (algo, train_df, val_df, trade_df, scaled_timesteps, seed,
+             os.path.join(model_dir, f"q{quarter_num:02d}_{algo}"), agent_kwargs)
+            for algo in algos
+        ]
+        if pool:
+            results = list(pool.map(fit_and_evaluate, *zip(*jobs)))
+        else:
+            results = [fit_and_evaluate(*job) for job in jobs]
 
-        for algo in algos:
-            print(f"    Training {algo}...")
-            try:
-                t_start              = datetime.now()
-                model                = train_agent(algo, train_df, scaled_timesteps)
-                elapsed_m            = (datetime.now() - t_start).seconds // 60
-                trained_models[algo] = model
-                print(f"    {algo} done ({elapsed_m}m)")
-            except Exception as e:
-                print(f"    {algo} FAILED: {e}")
-                continue
-
+        val_results  = {}
+        trade_values = {}
+        model_paths  = {}
         print(f"\n  Validating on {val_dates[0]} → {val_dates[-1]}...")
-        for algo, model in trained_models.items():
-            try:
-                metrics           = validate_agent(model, val_df)
-                val_results[algo] = metrics
-                print(
-                    f"    {algo:6s} | Sharpe: {metrics['sharpe']:+.4f} | "
-                    f"Return: {metrics['return']:+.2f}% | "
-                    f"Drawdown: {metrics['drawdown']*100:.2f}%"
-                )
-            except Exception as e:
-                print(f"    {algo}: validation failed: {e}")
+        for r in results:
+            algo = r["algo"]
+            if "error" in r:
+                print(f"    {algo} FAILED: {r['error']}")
+                continue
+            metrics            = r["val"]
+            val_results[algo]  = metrics
+            trade_values[algo] = r["trade_values"]
+            model_paths[algo]  = r["model_path"]
+            print(
+                f"    {algo:6s} | Sharpe: {metrics['sharpe']:+.4f} | "
+                f"Return: {metrics['return']:+.2f}% | "
+                f"Drawdown: {metrics['drawdown']*100:.2f}% | "
+                f"trained in {r['minutes']}m"
+            )
+
+        # Every algorithm's validation score and what it would have earned
+        # this quarter, for testing the selection rule afterwards
+        per_algo = {}
+        for algo in val_results:
+            per_algo[f"val_sharpe_{algo}"]   = val_results[algo]["sharpe"]
+            per_algo[f"val_return_{algo}"]   = val_results[algo]["return"]
+            per_algo[f"trade_return_{algo}"] = \
+                (trade_values[algo][-1] / INITIAL_CAPITAL - 1) * 100
 
         if not val_results:
             print("  No agents validated, skipping quarter.")
@@ -407,7 +502,6 @@ def rolling_train(
 
         best_algo   = max(filtered_results, key=lambda a: filtered_results[a]["sharpe"])
         best_sharpe = val_results[best_algo]["sharpe"]
-        best_model  = trained_models[best_algo]
 
         # Log filter actions
         if raw_best == "DDPG" and best_algo != "DDPG":
@@ -426,39 +520,47 @@ def rolling_train(
 
         print(f"\n  ✅ Selected: {best_algo} (Sharpe: {best_sharpe:+.4f})")
 
+        # All three models are saved; the log records which one was selected
+
         # ── Hard drawdown circuit breaker ──────────────────────────────
-        peak_value = max(all_portfolio_values)
+        # Sits out one quarter, then resets the peak. Without the reset the
+        # value can't recover while in cash, so it would never trade again.
         current_dd = (current_value - peak_value) / peak_value
         if current_dd < -0.15:
             print(
                 f"  ⚠️  Drawdown {current_dd*100:.1f}% exceeds -15% threshold. "
                 f"Holding cash this quarter."
             )
+            peak_value = current_value
             cursor = trade_start_idx
             quarter_log.append({
                 "quarter":        quarter_num,
                 "trade_start":    str(trade_dates[0]),
                 "trade_end":      str(trade_dates[-1]),
                 "best_algo":      "CASH",
+                "selected_algo":  best_algo,
                 "val_sharpe":     best_sharpe,
                 "quarter_return": 0.0,
                 "portfolio_value": current_value,
+                **per_algo,
             })
+            write_log(quarter_log, log_path)
             continue
 
         # ── Trade ──────────────────────────────────────────────────────
         print(f"  Trading {trade_dates[0]} → {trade_dates[-1]}...")
         try:
-            trade_values, final_info = trade_quarter(best_model, trade_df)
-
+            # Already run in the worker; predictions are deterministic
             scale_factor  = current_value / INITIAL_CAPITAL
-            scaled_values = [v * scale_factor for v in trade_values[1:]]
+            scaled_values = [v * scale_factor for v in trade_values[best_algo][1:]]
 
+            # Step k values the portfolio at day k+1's close
             all_portfolio_values.extend(scaled_values)
-            all_trade_dates.extend(trade_dates[:len(scaled_values)])
+            all_trade_dates.extend(trade_dates[1:1 + len(scaled_values)])
 
             quarter_return = (scaled_values[-1] / current_value - 1) * 100
             current_value  = scaled_values[-1]
+            peak_value     = max(peak_value, max(scaled_values))
 
             elapsed_q = (datetime.now() - quarter_start).seconds // 60
             print(
@@ -472,15 +574,22 @@ def rolling_train(
                 "trade_start":    str(trade_dates[0]),
                 "trade_end":      str(trade_dates[-1]),
                 "best_algo":      best_algo,
+                "selected_algo":  best_algo,
                 "val_sharpe":     best_sharpe,
                 "quarter_return": quarter_return,
                 "portfolio_value": current_value,
+                "model_path":     model_paths[best_algo],
+                **per_algo,
             })
+            write_log(quarter_log, log_path)
 
         except Exception as e:
             print(f"  Trading failed: {e}")
 
         cursor = trade_start_idx
+
+    if pool:
+        pool.shutdown()
 
     # ── Final Results ──────────────────────────────────────────────────
     total_return = (current_value / INITIAL_CAPITAL - 1) * 100
@@ -513,6 +622,33 @@ def rolling_train(
 
 # ── Entry Point ────────────────────────────────────────────────────────────────
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tag",  default="run9")
+    ap.add_argument("--start", default="2022-01-01")
+    ap.add_argument("--end",   default="2025-12-31")
+    ap.add_argument("--timesteps", type=int, default=200_000)
+    ap.add_argument("--workers", type=int, default=3,
+                    help="train the algorithms in parallel processes (1 = sequential)")
+    ap.add_argument("--ddpg-train-freq", type=int, default=4)
+    ap.add_argument("--ddpg-grad-steps", type=int, default=1)
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from this run's quarter_log.csv, replaying "
+                         "finished quarters from their saved models")
+    args = ap.parse_args()
+    keep_awake()
+
+    run_name  = f"{args.tag}_seed{args.seed}"
+    out_dir   = os.path.join("evaluation", "rolling", run_name)
+    model_dir = os.path.join("models", "rolling", run_name)
+
+    resume_log = None
+    if args.resume:
+        log_df     = pd.read_csv(os.path.join(out_dir, "quarter_log.csv"))
+        resume_log = log_df.to_dict("records")
+        print(f"Resuming after Q{len(resume_log)}")
+
+    print(f"Run: {run_name}")
     print("Loading data...")
 
     dfs = []
@@ -530,24 +666,31 @@ def main():
 
     portfolio_values, trade_dates, quarter_log = rolling_train(
         full_df         = full_df,
-        start_date      = "2022-01-01",
-        end_date        = "2025-12-31",
+        start_date      = args.start,
+        end_date        = args.end,
         algos           = ["PPO", "A2C", "DDPG"],
-        train_timesteps = 200_000,
+        train_timesteps = args.timesteps,
+        seed            = args.seed,
+        model_dir       = model_dir,
+        log_path        = os.path.join(out_dir, "quarter_log.csv"),
+        workers         = args.workers,
+        agent_kwargs    = dict(ddpg_train_freq=args.ddpg_train_freq,
+                               ddpg_gradient_steps=args.ddpg_grad_steps),
+        resume_log      = resume_log,
     )
 
-    os.makedirs("evaluation/rolling", exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
 
     results_df = pd.DataFrame({
         "date":            trade_dates[:len(portfolio_values)-1],
         "portfolio_value": portfolio_values[1:]
     })
-    results_df.to_csv("evaluation/rolling/portfolio_history.csv", index=False)
+    results_df.to_csv(os.path.join(out_dir, "portfolio_history.csv"), index=False)
 
     log_df = pd.DataFrame(quarter_log)
-    log_df.to_csv("evaluation/rolling/quarter_log.csv", index=False)
+    log_df.to_csv(os.path.join(out_dir, "quarter_log.csv"), index=False)
 
-    print("\nResults saved to evaluation/rolling/")
+    print(f"\nResults saved to {out_dir}/, models to {model_dir}/")
 
 
 if __name__ == "__main__":

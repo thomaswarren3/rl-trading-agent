@@ -1,4 +1,3 @@
-@"
 # Virtual environment
 venv/
 
@@ -25,10 +24,12 @@ data/processed/
 
 # VS Code
 .vscode/
-"@ | Out-File -FilePath .gitignore -Encoding utf8
 
 models/
 logs/
 
 evaluation/rolling/
 evaluation/plots/
+# Cross-sectional pipeline
+data/xs/
+evaluation/xs/

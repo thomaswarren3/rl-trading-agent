@@ -8,7 +8,10 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.config import (
     RAW_DATA_PATH,
     PROCESSED_DATA_PATH,
-    ROLLING_WINDOW_DAYS
+    ROLLING_WINDOW_DAYS,
+    TRAIN_START, TRAIN_END,
+    VAL_START, VAL_END,
+    TEST_START, TEST_END,
 )
 
 def compute_features(df):
@@ -99,37 +102,40 @@ def compute_features(df):
     return combined
 
 
-def process_split(split_name):
-    """Loads raw data, computes features, saves to processed folder."""
-    input_path  = os.path.join(RAW_DATA_PATH, f"{split_name}.csv")
-    output_path = os.path.join(PROCESSED_DATA_PATH, f"{split_name}_features.csv")
-
-    print(f"\nProcessing {split_name} split...")
-
-    df = pd.read_csv(input_path, parse_dates=["date"])
-    print(f"  Loaded {len(df)} raw rows")
-
-    featured = compute_features(df)
-    print(f"  After feature engineering: {len(featured)} rows")
-    print(f"  Features created: {len(featured.columns)} columns")
-    print(f"  Columns: {list(featured.columns)}")
-
-    os.makedirs(PROCESSED_DATA_PATH, exist_ok=True)
-    featured.to_csv(output_path, index=False)
-    print(f"  Saved to {output_path}")
-
-    return featured
-
-
 def main():
     print("=" * 50)
     print("Feature Engineering Pipeline")
     print("No look-ahead bias — rolling windows only")
     print("=" * 50)
 
-    train = process_split("train")
-    val   = process_split("val")
-    test  = process_split("test")
+    # Compute on the combined history, then split by date. Computing each
+    # split separately dropped its first ~20 days to indicator warm-up,
+    # leaving silent gaps (all of Jan 2022 and Jan 2023) when the rolling
+    # loop stitched the splits back together. Rolling windows only look
+    # backward, so this adds no look-ahead.
+    raw = pd.concat(
+        [pd.read_csv(os.path.join(RAW_DATA_PATH, f"{s}.csv"), parse_dates=["date"])
+         for s in ["train", "val", "test"]],
+        ignore_index=True,
+    )
+    print(f"\nLoaded {len(raw)} raw rows")
+    featured = compute_features(raw)
+    print(f"After feature engineering: {len(featured)} rows, {len(featured.columns)} columns")
+
+    splits = {
+        "train": (TRAIN_START, TRAIN_END),
+        "val":   (VAL_START, VAL_END),
+        "test":  (TEST_START, TEST_END),
+    }
+    os.makedirs(PROCESSED_DATA_PATH, exist_ok=True)
+    out = {}
+    for name, (start, end) in splits.items():
+        part = featured[(featured["date"] >= start) & (featured["date"] <= end)]
+        path = os.path.join(PROCESSED_DATA_PATH, f"{name}_features.csv")
+        part.to_csv(path, index=False)
+        out[name] = part
+        print(f"  {name}: {part['date'].min().date()} to {part['date'].max().date()} -> {path}")
+    train, val, test = out["train"], out["val"], out["test"]
 
     print("\n" + "=" * 50)
     print("Feature engineering complete. Summary:")
