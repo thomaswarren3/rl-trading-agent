@@ -1,3 +1,5 @@
+> **Pre-audit notes from runs 1 to 8. These results are invalid. See README.md.**
+
 # RL Trading Agent — Project Handoff Document
 *Last updated: May 2026*
 *Architecture: FROZEN — no further tuning based on backtest observations*
